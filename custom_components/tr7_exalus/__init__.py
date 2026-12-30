@@ -10,6 +10,7 @@ from typing import Any
 
 import websockets
 from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.protocol import State
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -51,7 +52,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     email = entry.data[CONF_EMAIL]
     password = entry.data[CONF_PASSWORD]
 
-    coordinator = TR7ExalusCoordinator(hass, host, email, password)
+    coordinator = TR7ExalusCoordinator(hass, entry, host, email, password)
 
     try:
         await coordinator.async_config_entry_first_refresh()
@@ -81,7 +82,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 class TR7ExalusCoordinator(DataUpdateCoordinator):
     """Class to manage fetching data from the TR7 Exalus system."""
 
-    def __init__(self, hass: HomeAssistant, host: str, email: str, password: str) -> None:
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, host: str, email: str, password: str
+    ) -> None:
         """Initialize."""
         self.host = host
         self.email = email
@@ -111,17 +114,53 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=timedelta(seconds=30),  # Health check every 30 seconds
         )
 
     def _is_websocket_connected(self) -> bool:
-        """Check if WebSocket is connected."""
-        try:
-            return self.websocket is not None and not self.websocket.closed
-        except AttributeError:
-            # Handle different websocket library versions
-            return self.websocket is not None
+        """Check if WebSocket is connected.
+
+        websockets >= 14 (the asyncio implementation used by current Home
+        Assistant) has no ``closed`` attribute, only ``state``. The old code
+        fell back to "connected" on AttributeError, so a dead socket was
+        treated as alive forever and the integration never reconnected.
+        """
+        ws = self.websocket
+        if ws is None:
+            return False
+        state = getattr(ws, "state", None)
+        if state is not None:
+            return state is State.OPEN
+        closed = getattr(ws, "closed", None)
+        if closed is not None:
+            return not closed
+        return False
+
+    def _drop_connection(self, ws=None) -> None:
+        """Forget a dead WebSocket so the next update reconnects.
+
+        If ``ws`` is given, only drop it when it is still the current socket
+        (a stale listener must not throw away a fresh connection).
+        """
+        if ws is not None and ws is not self.websocket:
+            return
+        self.websocket = None
+        self.authenticated = False
+        self._last_auth_time = None
+        if self._auth_refresh_task:
+            self._auth_refresh_task.cancel()
+            self._auth_refresh_task = None
+
+    def _schedule_refresh(self) -> None:
+        """Request a refresh without blocking the caller.
+
+        Called from the listener task; awaiting the refresh there would block
+        message handling (auth replies could not be processed) and would let
+        ``_connect`` cancel the very task that is running it.
+        """
+        self.hass.async_create_task(self.async_request_refresh())
 
     def _calculate_session_health_score(self) -> int:
         """Calculate session health score (0-100, higher is better)."""
@@ -279,6 +318,21 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
 
     async def _connect(self) -> None:
         """Connect to WebSocket."""
+        # Tear down any previous connection and its tasks first
+        old_ws = self.websocket
+        self.websocket = None
+        if self._listen_task and self._listen_task is not asyncio.current_task():
+            self._listen_task.cancel()
+        self._listen_task = None
+        if self._auth_refresh_task:
+            self._auth_refresh_task.cancel()
+            self._auth_refresh_task = None
+        if old_ws is not None:
+            try:
+                await asyncio.wait_for(old_ws.close(), timeout=5)
+            except Exception:  # noqa: BLE001 - socket is already broken
+                pass
+
         try:
             uri = f"ws://{self.host}:{DEFAULT_PORT}{WS_API_PATH}"
             _LOGGER.info("Connecting to TR7 Exalus at %s", uri)
@@ -308,14 +362,10 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
             self._command_delay = 0.5
             self._timeout_count = 0
 
-            # Cancel any existing tasks
-            if self._listen_task:
-                self._listen_task.cancel()
-            if self._auth_refresh_task:
-                self._auth_refresh_task.cancel()
-
             # Start listening for messages BEFORE authentication
-            self._listen_task = asyncio.create_task(self._listen_for_messages())
+            self._listen_task = asyncio.create_task(
+                self._listen_for_messages(self.websocket)
+            )
 
             # Give the listener a moment to start
             await asyncio.sleep(0.5)
@@ -325,7 +375,9 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
         except (OSError, WebSocketException, asyncio.TimeoutError) as err:
             self._connection_failures += 1
             _LOGGER.error("Error connecting to TR7 Exalus (failure #%d): %s", self._connection_failures, err)
-            raise ConfigEntryNotReady from err
+            # UpdateFailed is what a coordinator update must raise; during the
+            # first refresh HA turns it into ConfigEntryNotReady by itself.
+            raise UpdateFailed(f"Cannot connect to TR7 Exalus: {err}") from err
 
     async def _authenticate(self) -> None:
         """Authenticate with the TR7 system."""
@@ -343,6 +395,12 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
 
             _LOGGER.info("Sending authentication request with transaction ID: %s", transaction_id)
             _LOGGER.debug("Login message: %s", {**login_message, "Data": {"Email": self.email, "Password": "***"}})
+
+            # The event is shared per connection; clear it so we wait for the
+            # reply to THIS login and not one that was already received.
+            if self._auth_event is None:
+                self._auth_event = asyncio.Event()
+            self._auth_event.clear()
 
             await self._send_message(login_message)
 
@@ -416,7 +474,10 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
 
             try:
                 message_str = json.dumps(message)
-                _LOGGER.info("Sending WebSocket message: %s", message_str)
+                if isinstance(message.get("Data"), dict) and "Password" in message["Data"]:
+                    _LOGGER.debug("Sending WebSocket message: %s", {**message, "Data": {**message["Data"], "Password": "***"}})
+                else:
+                    _LOGGER.debug("Sending WebSocket message: %s", message_str)
                 await self.websocket.send(message_str)
                 _LOGGER.debug("Message sent successfully")
 
@@ -431,40 +492,29 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
                 # Track successful command for health monitoring
                 self._last_successful_command = datetime.now()
 
-            except (ConnectionClosed, WebSocketException) as err:
+            except (ConnectionClosed, WebSocketException, OSError) as err:
                 _LOGGER.error("Error sending message: %s", err)
-                self.authenticated = False
-                self._last_auth_time = None
+                self._drop_connection()
                 raise UpdateFailed(f"Failed to send message: {err}") from err
 
-    async def _listen_for_messages(self) -> None:
-        """Listen for incoming WebSocket messages."""
+    async def _listen_for_messages(self, ws) -> None:
+        """Listen for incoming WebSocket messages on ``ws``."""
         try:
-            async for message in self.websocket:
+            async for message in ws:
                 await self._handle_message(message)
-        except ConnectionClosed:
-            _LOGGER.warning("WebSocket connection closed")
-            self.authenticated = False
-            self._last_auth_time = None
-            # Cancel auth refresh task when connection closes
-            if self._auth_refresh_task:
-                self._auth_refresh_task.cancel()
-            # Speed up recovery by triggering a refresh
-            try:
-                await self.async_request_refresh()
-            except Exception:
-                pass
-        except Exception as err:
+            _LOGGER.warning("WebSocket connection closed by TR7")
+        except asyncio.CancelledError:
+            raise
+        except ConnectionClosed as err:
+            _LOGGER.warning("WebSocket connection closed: %s", err)
+        except Exception as err:  # noqa: BLE001
             _LOGGER.error("Error in message listener: %s", err)
-            self.authenticated = False
-            self._last_auth_time = None
-            # Cancel auth refresh task on errors
-            if self._auth_refresh_task:
-                self._auth_refresh_task.cancel()
-            try:
-                await self.async_request_refresh()
-            except Exception:
-                pass
+        # Whatever ended the loop, this socket is unusable now
+        if ws is self.websocket:
+            self._drop_connection(ws)
+            self._listen_task = None
+            self.async_update_listeners()  # mark covers unavailable right away
+            self._schedule_refresh()  # reconnect without waiting 30 s
 
     async def _handle_message(self, message: str) -> None:
         """Handle incoming WebSocket message."""
@@ -573,10 +623,7 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
                 # Treat non-zero status as likely auth/session issue
                 self.authenticated = False
                 self._last_auth_time = None
-                try:
-                    await self.async_request_refresh()
-                except Exception:
-                    pass
+                self._schedule_refresh()
                 return
 
             if not device_list:
@@ -588,10 +635,7 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
                     self.authenticated = False
                     self._last_auth_time = None
                     # Trigger a refresh cycle to reconnect/authenticate
-                    try:
-                        await self.async_request_refresh()
-                    except Exception:
-                        pass
+                    self._schedule_refresh()
                 return
 
             _LOGGER.info("Processing %d devices from device states response", len(device_list))
@@ -849,6 +893,8 @@ class TR7ExalusCoordinator(DataUpdateCoordinator):
                 _LOGGER.warning("Error closing WebSocket: %s", err)
 
         self.websocket = None
+        self._listen_task = None
+        self._auth_refresh_task = None
         self.authenticated = False
         self._last_auth_time = None
         self._last_activity = None

@@ -30,10 +30,7 @@ async def async_setup_entry(
     """Set up the TR7 Exalus cover platform."""
     coordinator: TR7ExalusCoordinator = hass.data[DOMAIN][config_entry.entry_id]
 
-    # Wait for initial data and ensure device discovery is complete
-    await coordinator.async_config_entry_first_refresh()
-
-    # The coordinator should have devices after first refresh, but let's ensure it
+    # async_setup_entry in __init__.py already did the first refresh
     if not coordinator.devices:
         _LOGGER.warning("No devices found after first refresh. This might indicate a discovery issue.")
 
@@ -112,7 +109,7 @@ class TR7ExalusCover(CoordinatorEntity, CoverEntity):
             total_devices = len(self.coordinator.devices)
             device_list = [guid[-8:] for guid in self.coordinator.devices.keys()]
 
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Device %s unavailable: authenticated=%s, device_exists=%s, total_devices=%d, known_devices=%s",
                 device_short,
                 authenticated,
